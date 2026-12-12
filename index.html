@@ -1,0 +1,254 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Samesofa: watch, share and talk together</title>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,700&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/peerjs@1.5.4/dist/peerjs.min.js"></script>
+<style>
+:root{--bg:#201a3d;--panel:#2d2554;--line:#463b7a;--text:#f3efff;--mute:#b4aad8;--sun:#ffb627;--coral:#ff6b6b}
+*{box-sizing:border-box;margin:0}
+body{background:var(--bg);color:var(--text);font:16px/1.45 'Bricolage Grotesque',system-ui,sans-serif;height:100dvh}
+button,input{font:inherit;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--text);padding:10px 14px;min-width:0}
+button{cursor:pointer}button.main{background:var(--sun);border-color:var(--sun);color:#201a3d;font-weight:700}
+button.on{background:var(--coral);border-color:var(--coral);color:#201a3d}
+:focus-visible{outline:3px solid var(--sun);outline-offset:2px}
+[hidden]{display:none!important}
+#lobby{max-width:460px;margin:auto;padding:12vh 20px;display:grid;gap:14px}
+h1{font-size:clamp(2.6rem,9vw,4rem);line-height:.95;letter-spacing:-.03em}
+#lobby p{color:var(--mute)}
+#app{display:grid;grid-template:auto 1fr auto/1fr 340px;height:100dvh;gap:12px;padding:12px}
+header{grid-column:1/-1;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+header b{font-size:1.4rem;margin-right:auto}
+#stage{overflow:auto;display:grid;gap:12px;align-content:start;min-height:0}
+#yt{display:flex;gap:8px}#yt input{flex:1}
+#playerBox{aspect-ratio:16/9;width:100%;max-height:62vh}#playerBox iframe{width:100%;height:100%;border:0;border-radius:16px}
+video{width:100%;max-height:70vh;background:#000;border-radius:16px}
+figcaption{color:var(--mute);font-size:.9rem}
+#empty{border:2px dashed var(--line);border-radius:16px;padding:40px 20px;text-align:center;color:var(--mute)}
+aside{grid-row:2/4;grid-column:2;background:var(--panel);border-radius:18px;display:flex;flex-direction:column;min-height:0;padding:12px;gap:10px}
+#people{display:flex;gap:6px;flex-wrap:wrap}#people span{border:1px solid var(--line);border-radius:99px;padding:2px 10px;font-size:.85rem}
+#log{flex:1;overflow:auto;display:flex;flex-direction:column;gap:8px;overflow-wrap:anywhere}
+#log div{background:var(--bg);padding:7px 11px;border-radius:12px;align-self:flex-start;max-width:90%}
+#log small{display:block;color:var(--sun)}
+#chat{display:flex;gap:8px}#chat input{flex:1;background:var(--bg)}
+#bar{display:flex;gap:10px;justify-content:center;flex-wrap:wrap}
+@media(max-width:760px){body{height:auto}#app{display:flex;flex-direction:column;height:auto}aside{height:60dvh}}
+</style>
+</head>
+<body>
+<section id="lobby">
+  <h1>Same sofa, different cities.</h1>
+  <p>Share your screen, watch YouTube in sync, talk and chat. Free, with no account.</p>
+  <input id="name" placeholder="Your name" maxlength="20" aria-label="Your name">
+  <button class="main" id="go">Create a room</button>
+  <p id="status" role="status"></p>
+</section>
+
+<main id="app" hidden>
+  <header><b>Samesofa</b><button class="main" id="invite">Copy invite link</button><button id="leave">Leave</button></header>
+  <div id="stage">
+    <form id="yt"><input id="url" placeholder="Paste a YouTube link" aria-label="YouTube link"><button>Play for everyone</button></form>
+    <div id="playerBox" hidden><div id="player"></div></div>
+    <div id="screens"></div>
+    <div id="empty">Nothing playing yet. Paste a YouTube link or share your screen.</div>
+  </div>
+  <aside>
+    <div id="people"></div>
+    <div id="log" aria-live="polite"></div>
+    <form id="chat"><input id="msg" placeholder="Message the room" maxlength="500" aria-label="Message"><button class="main">Send</button></form>
+  </aside>
+  <div id="bar"><button id="mic">Join voice</button><button id="share">Share screen</button></div>
+</main>
+
+<script>
+const $=id=>document.getElementById(id);
+const room=location.hash.slice(1), isHost=!room;
+let peer, me, hostConn, roster=[], video=null, player, ytReady, quietUntil=0;
+const conns={}, local={}, calls={}; // local: my streams, calls: my outgoing media
+if(room)$('go').textContent='Join room';
+
+$('go').onclick=()=>{
+  const name=$('name').value.trim()||'Guest';
+  if(!window.Peer){$('status').textContent='The connection library did not load. Check your internet or turn off your ad blocker, then reload.';return}
+  $('go').disabled=true; $('status').textContent='Connecting…';
+  const fail=t=>{clearTimeout(timer);$('status').textContent=t;$('go').disabled=false;peer?.destroy()};
+  const timer=setTimeout(()=>{if($('app').hidden)fail('No answer from the connection server. Open the hosted site in Chrome or Edge, or try another network.')},15000);
+  // randomUUID is missing on plain http pages, so build the id another way
+  peer=new Peer(isHost?'sofa-'+Date.now().toString(36)+Math.random().toString(36).slice(2,10):undefined);
+  peer.on('error',e=>{
+    if(!$('app').hidden){note('Connection problem: '+e.type);return}
+    fail(e.type==='peer-unavailable'?'This room is closed. Ask for a new link.':'Could not connect ('+e.type+'). Try again.');
+  });
+  peer.on('call',call=>{
+    call.answer();
+    call.on('stream',s=>showMedia(call.peer,call.metadata.kind,s));
+  });
+  peer.on('open',id=>{
+    me=id;
+    if(isHost){
+      try{history.replaceState(null,'','#'+id)}catch{} // some previews block this
+      roster=[{id,name}]; enter(); renderPeople();
+      peer.on('connection',accept);
+    }else{
+      hostConn=peer.connect(room,{metadata:{name},reliable:true});
+      hostConn.on('open',enter);
+      hostConn.on('data',handle);
+      hostConn.on('close',()=>note('The host left, so this room has ended.'));
+    }
+  });
+};
+
+/* Host: relays messages and keeps the guest list */
+function accept(c){
+  c.on('open',()=>{
+    conns[c.peer]=c;
+    roster.push({id:c.peer,name:String(c.metadata?.name||'Guest').slice(0,20)});
+    publish({type:'roster',roster});
+    if(video)c.send({type:'video',...now()});
+  });
+  c.on('data',d=>publish({...d,from:c.peer},c.peer));
+  c.on('close',()=>{
+    delete conns[c.peer];
+    roster=roster.filter(p=>p.id!==c.peer);
+    publish({type:'roster',roster});
+  });
+}
+function publish(d,skip){
+  if(d.type==='roster'&&skip)return; // guests cannot change the list
+  for(const id in conns)if(id!==skip)conns[id].send(d);
+  handle(d);
+}
+function send(d){
+  d.from=me;
+  if(isHost){ for(const id in conns)conns[id].send(d); }
+  else hostConn.send(d);
+}
+
+const nameOf=id=>roster.find(p=>p.id===id)?.name||'Guest';
+function handle(d){
+  if(d.type==='roster'){
+    const ids=d.roster.map(p=>p.id);
+    document.querySelectorAll('[data-peer]').forEach(el=>{if(!ids.includes(el.dataset.peer))el.remove()});
+    for(const k in calls)if(!ids.includes(k.split('|')[0]))delete calls[k];
+    roster=d.roster; renderPeople(); Object.keys(local).forEach(callAll);
+  }
+  if(d.type==='chat')addChat(nameOf(d.from),d.text);
+  if(d.type==='video')applyVideo(d);
+  if(d.type==='off')$(d.kind+d.from)?.remove();
+  refreshEmpty();
+}
+
+function enter(){$('lobby').hidden=true;$('app').hidden=false}
+function renderPeople(){
+  $('people').replaceChildren(...roster.map(p=>Object.assign(document.createElement('span'),{textContent:p.name+(p.id===me?' (you)':'')})));
+}
+function addChat(who,text){
+  const row=document.createElement('div'), s=document.createElement('small');
+  s.textContent=who; row.append(s,String(text)); $('log').append(row);
+  $('log').scrollTop=$('log').scrollHeight;
+}
+const note=t=>addChat('Room',t);
+$('chat').onsubmit=e=>{
+  e.preventDefault();
+  const text=$('msg').value.trim(); if(!text)return;
+  send({type:'chat',text}); addChat('You',text); $('msg').value='';
+};
+$('invite').onclick=async()=>{
+  try{await navigator.clipboard.writeText(location.origin+location.pathname+'#'+(isHost?me:room));note('Invite link copied.')}
+  catch{note('Copy the link from your address bar.')}
+};
+$('leave').onclick=()=>{peer.destroy();location.href=location.pathname};
+
+/* Voice and screen: sent directly between browsers */
+function callAll(kind){
+  roster.forEach(p=>{
+    const key=p.id+'|'+kind;
+    if(p.id!==me&&!calls[key])calls[key]=peer.call(p.id,local[kind],{metadata:{kind}});
+  });
+}
+function showMedia(id,kind,stream){
+  let el=$(kind+id);
+  if(!el){
+    el=document.createElement('figure'); el.id=kind+id; el.dataset.peer=id;
+    const m=document.createElement(kind==='screen'?'video':'audio');
+    m.autoplay=true; m.playsInline=true; m.controls=kind==='screen';
+    el.append(m);
+    if(kind==='screen')el.append(Object.assign(document.createElement('figcaption'),{textContent:nameOf(id)+"'s screen"}));
+    $(kind==='screen'?'screens':'app').append(el);
+  }
+  const m=el.firstChild; m.srcObject=stream; m.play().catch(()=>{});
+  refreshEmpty();
+}
+function stop(kind){
+  local[kind].getTracks().forEach(t=>t.stop()); delete local[kind];
+  for(const k in calls)if(k.endsWith('|'+kind)){calls[k].close();delete calls[k]}
+  send({type:'off',kind}); $(kind+me)?.remove();
+  setButton(kind,false); refreshEmpty();
+}
+function setButton(kind,on){
+  const b=$(kind==='voice'?'mic':'share');
+  b.classList.toggle('on',on);
+  b.textContent=kind==='voice'?(on?'Leave voice':'Join voice'):(on?'Stop sharing':'Share screen');
+}
+async function toggle(kind){
+  if(local[kind])return stop(kind);
+  try{
+    local[kind]=kind==='voice'
+      ?await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}})
+      :await navigator.mediaDevices.getDisplayMedia({video:true,audio:true});
+  }catch{
+    return note(kind==='voice'?'Allow microphone access to join voice.':'Screen sharing did not start. Most phone browsers cannot share; use a computer.');
+  }
+  setButton(kind,true); callAll(kind);
+  if(kind==='screen'){
+    showMedia(me,kind,local.screen); $(kind+me).firstChild.muted=true;
+    local.screen.getVideoTracks()[0].onended=()=>local.screen&&stop('screen');
+  }
+}
+$('mic').onclick=()=>toggle('voice');
+$('share').onclick=()=>toggle('screen');
+function refreshEmpty(){$('empty').hidden=!!video||$('screens').childElementCount>0}
+
+/* YouTube kept in sync */
+function now(){
+  return {id:video.id,playing:video.playing,t:video.t+(video.playing?(Date.now()-video.at)/1000:0)};
+}
+function loadApi(){
+  return ytReady||=new Promise(done=>{
+    window.onYouTubeIframeAPIReady=done;
+    document.head.append(Object.assign(document.createElement('script'),{src:'https://www.youtube.com/iframe_api'}));
+  });
+}
+async function applyVideo(d){
+  video={id:d.id,t:d.t,playing:d.playing,at:Date.now()};
+  $('playerBox').hidden=false; refreshEmpty();
+  await loadApi();
+  quietUntil=Date.now()+1500; // ignore events caused by this update
+  if(!player){
+    player=new Promise(done=>{
+      const p=new YT.Player('player',{videoId:video.id,playerVars:{playsinline:1},events:{onReady:()=>done(p),onStateChange}});
+    });
+  }
+  const p=await player, s=now();
+  quietUntil=Date.now()+1500;
+  if(p.getVideoData().video_id!==s.id)p.loadVideoById(s.id,s.t);
+  else p.seekTo(s.t,true);
+  s.playing?p.playVideo():p.pauseVideo();
+}
+function onStateChange(e){
+  if(Date.now()<quietUntil||(e.data!==1&&e.data!==2))return;
+  video={id:e.target.getVideoData().video_id,t:e.target.getCurrentTime(),playing:e.data===1,at:Date.now()};
+  send({type:'video',...now()});
+}
+$('yt').onsubmit=e=>{
+  e.preventDefault();
+  const id=$('url').value.match(/(?:v=|youtu\.be\/|shorts\/|live\/|embed\/)([\w-]{11})/)?.[1];
+  if(!id)return note('That does not look like a YouTube video link.');
+  const d={type:'video',id,t:0,playing:true};
+  send({...d}); applyVideo(d); $('url').value='';
+};
+</script>
+</body>
+</html>
